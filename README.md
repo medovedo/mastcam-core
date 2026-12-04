@@ -34,7 +34,13 @@ Modular Rust (Edition 2024) video processing and telemetry overlay service for a
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `INPUT_RTSP_URL` | `rtsp://mastcam.local:8554/cam-hd` | Upstream H.264 RTSP stream URL |
+| `INPUT_VIDEO_PATH` | *(unset)* | Local video file or directory of videos (`.avi`, `.mp4`, `.mkv`, etc.) to process instead of RTSP |
+| `INPUT_VIDEO_LOOP` | `true` (RTSP) / `false` (files) | Loop playlist after reaching the last video |
+| `INPUT_VIDEO_REALTIME` | `true` (RTSP) / `false` (files) | Pace file playback at native FPS (`false` processes as fast as possible) |
+| `INPUT_VIDEO_LIMIT` | *(all)* | Optional maximum number of videos to process from a directory |
 | `OUTPUT_RTSP_URL` | `rtsp://127.0.0.1:8554/cam-hd-processed` | Local MediaMTX RTSP publish URL |
+| `OUTPUT_VIDEO_DIR` | *(unset)* | Write `<name>_tagged.mp4` + `<name>_detections.json` into this directory instead of publishing RTSP |
+| `HORIZON_OVERLAY` | `true` | Render the artificial horizon and HUD overlay (`false` for detection boxes only) |
 | `VIDEO_BACKEND` | `cpu` | `cpu` (`avdec_h264`/`x264enc`) or `vaapi` (`vah264dec`/`vah264enc`) |
 | `TELEMETRY_UDP_ADDR` | `0.0.0.0:5005` | UDP socket receiving `{"roll_deg": f32, "pitch_deg": f32}` |
 | `RTSP_LATENCY_MS` | `100` | `rtspsrc` jitterbuffer latency in milliseconds |
@@ -47,7 +53,8 @@ Modular Rust (Edition 2024) video processing and telemetry overlay service for a
 | `YOLO_CLASSES` | `person,boat` | Comma-separated class names/IDs to display (or `all`) |
 | `YOLO_CONF_THRESHOLD` | `0.35` | Minimum detection confidence (`0.05`–`0.95`) |
 | `YOLO_IOU_THRESHOLD` | `0.45` | NMS IoU suppression threshold (`0.10`–`0.95`) |
-| `YOLO_INTRA_THREADS` | `2` | ONNX Runtime CPU threads for background inference |
+| `YOLO_INTRA_THREADS` | `4` | ONNX Runtime CPU threads for inference |
+| `YOLO_SYNC` | `true` (files) / `false` (RTSP) | Run YOLO synchronously per frame (`true`) or asynchronously in background (`false`) |
 | `RUST_LOG` | `mastcam_core=info,warn` | `tracing-subscriber` log filter |
 
 ## Native Development on Ubuntu (24.04 LTS)
@@ -183,6 +190,23 @@ VIDEO_BACKEND=cpu cargo run --release
 ```
 
 For Intel N150 OpenVINO iGPU acceleration, compile with `--features openvino`.
+
+### Batch Tagging Local Videos (e.g. `VIS_Onshore/Videos`)
+
+Point `INPUT_VIDEO_PATH` at a single video file or directory (automatically loads `./models/yolo11n.onnx` if `YOLO_MODEL_PATH` is unset):
+
+```bash
+# Offline batch mode: write tagged MP4 videos + per-frame detection JSON reports
+INPUT_VIDEO_PATH=./VIS_Onshore/Videos \
+OUTPUT_VIDEO_DIR=./tagged_videos \
+VIDEO_BACKEND=cpu \
+cargo run --release
+
+# Live playlist mode: stream all videos through YOLO + HUD to MediaMTX (WebRTC/RTSP)
+INPUT_VIDEO_PATH=./VIS_Onshore/Videos \
+VIDEO_BACKEND=cpu \
+cargo run --release
+```
 
 ## Extending the Processing Pipeline
 

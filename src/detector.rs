@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
+use serde::Serialize;
 use tracing::{debug, info, warn};
 
 use crate::config::{DetectorConfig, VideoBackend};
@@ -22,7 +24,7 @@ use crate::processor::{
 };
 
 /// Bounding box detection mapped back to the original video frame coordinates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Detection {
     pub class_id: usize,
     pub label: String,
@@ -31,6 +33,79 @@ pub struct Detection {
     pub y1: f32,
     pub x2: f32,
     pub y2: f32,
+}
+
+/// Serialized per-frame detection entry written to `<video>_detections.json` in batch mode.
+#[derive(Debug, Clone, Serialize)]
+struct FrameDetectionRecord {
+    frame_index: u64,
+    pts_ms: Option<u64>,
+    inference_ms: f64,
+    detections: Vec<Detection>,
+}
+
+/// Per-video summary written alongside tagged videos in batch mode.
+#[derive(Debug, Clone, Serialize)]
+struct VideoDetectionReport {
+    source: String,
+    frames_processed: u64,
+    frames_with_detections: u64,
+    total_detections: u64,
+    avg_inference_ms: f64,
+    class_counts: BTreeMap<String, u64>,
+    frames: Vec<FrameDetectionRecord>,
+}
+
+#[derive(Debug, Default)]
+struct SourceStats {
+    frames_processed: u64,
+    frames_with_detections: u64,
+    total_detections: u64,
+    inference_ms_sum: f64,
+    inference_runs: u64,
+    class_counts: BTreeMap<String, u64>,
+    records: Vec<FrameDetectionRecord>,
+}
+
+impl SourceStats {
+    fn clear(&mut self) {
+        self.frames_processed = 0;
+        self.frames_with_detections = 0;
+        self.total_detections = 0;
+        self.inference_ms_sum = 0.0;
+        self.inference_runs = 0;
+        self.class_counts.clear();
+        self.records.clear();
+    }
+
+    fn record_frame(
+        &mut self,
+        ctx: &FrameContext<'_>,
+        detections: &[Detection],
+        inference_ms: Option<f64>,
+        record_per_frame: bool,
+    ) {
+        self.frames_processed = self.frames_processed.saturating_add(1);
+        if let Some(ms) = inference_ms {
+            self.inference_ms_sum += ms;
+            self.inference_runs = self.inference_runs.saturating_add(1);
+        }
+        if !detections.is_empty() {
+            self.frames_with_detections = self.frames_with_detections.saturating_add(1);
+            self.total_detections = self.total_detections.saturating_add(detections.len() as u64);
+            for det in detections {
+                *self.class_counts.entry(det.label.clone()).or_insert(0) += 1;
+            }
+            if record_per_frame {
+                self.records.push(FrameDetectionRecord {
+                    frame_index: ctx.frame_index,
+                    pts_ms: ctx.pts_ns.map(|ns| ns / 1_000_000),
+                    inference_ms: inference_ms.unwrap_or(0.0),
+                    detections: detections.to_vec(),
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,25 +193,43 @@ fn default_marine_coco_name(class_id: usize) -> Option<&'static str> {
     }
 }
 
-/// Asynchronous YOLO ONNX object detector implementing `FrameProcessor`.
+enum InferenceEngine {
+    /// Non-blocking background thread for live 30 FPS RTSP streams.
+    Async {
+        mailbox: Arc<(Mutex<Option<InferenceJob>>, Condvar)>,
+        latest: Arc<RwLock<Option<DetectionSnapshot>>>,
+        stop_flag: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+        max_detection_age: Duration,
+    },
+    /// Deterministic per-frame inference for offline batch video tagging.
+    Sync {
+        session: Session,
+        input_size: u32,
+        config: DetectorConfig,
+        labels: LabelMap,
+        tensor_buf: Vec<f32>,
+    },
+}
+
+/// YOLO ONNX object detector implementing `FrameProcessor`.
 ///
-/// Decouples inference from the GStreamer video worker via a dedicated background thread
-/// so the live navigation stream stays smooth at 30 FPS even when inference runs at 10-20 Hz.
+/// Supports both asynchronous background inference (keeping live RTSP smooth at 30 FPS)
+/// and synchronous per-frame inference (exact zero-lag bounding boxes for batch video files).
 pub struct YoloDetectorProcessor {
-    mailbox: Arc<(Mutex<Option<InferenceJob>>, Condvar)>,
-    latest: Arc<RwLock<Option<DetectionSnapshot>>>,
-    stop_flag: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-    max_detection_age: Duration,
+    engine: InferenceEngine,
     font: Option<FontVec>,
+    record_per_frame: bool,
+    stats: SourceStats,
 }
 
 impl YoloDetectorProcessor {
-    /// Initializes an ONNX Runtime session and spawns the background inference worker thread.
+    /// Initializes an ONNX Runtime session in either sync or async inference mode.
     pub fn new(
         config: &DetectorConfig,
         video_backend: VideoBackend,
         hud_font_path: Option<&Path>,
+        record_per_frame: bool,
     ) -> Result<Self> {
         let labels = LabelMap::load(config.labels_path.as_deref())?;
         let session = build_ort_session(config, video_backend)?;
@@ -147,77 +240,69 @@ impl YoloDetectorProcessor {
             input_size,
             conf_threshold = config.conf_threshold,
             iou_threshold = config.iou_threshold,
+            sync = config.sync_inference,
             classes = ?config.class_filter,
             "Initialized YOLO ONNX object detector"
         );
 
-        let mailbox: Arc<(Mutex<Option<InferenceJob>>, Condvar)> =
-            Arc::new((Mutex::new(None), Condvar::new()));
-        let latest: Arc<RwLock<Option<DetectionSnapshot>>> = Arc::new(RwLock::new(None));
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let engine = if config.sync_inference {
+            let tensor_buf = vec![0.0_f32; 3 * (input_size as usize) * (input_size as usize)];
+            InferenceEngine::Sync {
+                session,
+                input_size,
+                config: config.clone(),
+                labels,
+                tensor_buf,
+            }
+        } else {
+            let mailbox: Arc<(Mutex<Option<InferenceJob>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
+            let latest: Arc<RwLock<Option<DetectionSnapshot>>> = Arc::new(RwLock::new(None));
+            let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let worker_mailbox = Arc::clone(&mailbox);
-        let worker_latest = Arc::clone(&latest);
-        let worker_stop = Arc::clone(&stop_flag);
-        let worker_cfg = config.clone();
+            let worker_mailbox = Arc::clone(&mailbox);
+            let worker_latest = Arc::clone(&latest);
+            let worker_stop = Arc::clone(&stop_flag);
+            let worker_cfg = config.clone();
 
-        let worker = thread::Builder::new()
-            .name("yolo-inference".to_owned())
-            .spawn(move || {
-                run_inference_worker(
-                    session,
-                    input_size,
-                    worker_cfg,
-                    labels,
-                    worker_mailbox,
-                    worker_latest,
-                    worker_stop,
-                );
-            })
-            .context("failed to spawn YOLO inference worker thread")?;
+            let worker = thread::Builder::new()
+                .name("yolo-inference".to_owned())
+                .spawn(move || {
+                    run_inference_worker(
+                        session,
+                        input_size,
+                        worker_cfg,
+                        labels,
+                        worker_mailbox,
+                        worker_latest,
+                        worker_stop,
+                    );
+                })
+                .context("failed to spawn YOLO inference worker thread")?;
+
+            InferenceEngine::Async {
+                mailbox,
+                latest,
+                stop_flag,
+                worker: Some(worker),
+                max_detection_age: config.max_detection_age,
+            }
+        };
 
         Ok(Self {
-            mailbox,
-            latest,
-            stop_flag,
-            worker: Some(worker),
-            max_detection_age: config.max_detection_age,
+            engine,
             font: load_hud_font(hud_font_path),
+            record_per_frame,
+            stats: SourceStats::default(),
         })
     }
 
-    fn submit_frame_if_idle(&self, frame: &RgbaImage) {
-        let (lock, cvar) = &*self.mailbox;
-        let Ok(mut slot) = lock.try_lock() else {
-            return;
-        };
-        if slot.is_none() {
-            *slot = Some(InferenceJob {
-                rgba: frame.as_raw().clone(),
-                width: frame.width(),
-                height: frame.height(),
-            });
-            cvar.notify_one();
-        }
-    }
-
-    fn latest_detections(&self) -> Option<DetectionSnapshot> {
-        let guard = match self.latest.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard
-            .as_ref()
-            .filter(|snap| snap.updated_at.elapsed() <= self.max_detection_age)
-            .cloned()
-    }
-
-    fn draw_detections(&self, frame: &mut RgbaImage, snapshot: &DetectionSnapshot) {
+    fn draw_detections(&self, frame: &mut RgbaImage, detections: &[Detection], inference_ms: f64) {
         let w = frame.width();
         let h = frame.height();
         let scale_px = (h as f32 * 0.021).clamp(13.0, 22.0);
 
-        for det in &snapshot.detections {
+        for det in detections {
             let x1 = det.x1.clamp(0.0, (w.saturating_sub(1)) as f32) as i32;
             let y1 = det.y1.clamp(0.0, (h.saturating_sub(1)) as f32) as i32;
             let x2 = det.x2.clamp(0.0, (w.saturating_sub(1)) as f32) as i32;
@@ -279,10 +364,10 @@ impl YoloDetectorProcessor {
             }
         }
 
-        if !snapshot.detections.is_empty() {
+        if !detections.is_empty() {
             debug!(
-                detections = snapshot.detections.len(),
-                inference_ms = format_args!("{:.1}", snapshot.inference_ms),
+                detections = detections.len(),
+                inference_ms = format_args!("{inference_ms:.1}"),
                 "Rendered YOLO detection overlays"
             );
         }
@@ -294,26 +379,177 @@ impl FrameProcessor for YoloDetectorProcessor {
         "yolo_detector"
     }
 
-    fn process(&mut self, frame: &mut RgbaImage, _ctx: &FrameContext) -> Result<()> {
-        self.submit_frame_if_idle(frame);
+    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) -> Result<()> {
+        let (detections, inference_ms) = match &mut self.engine {
+            InferenceEngine::Sync {
+                session,
+                input_size,
+                config,
+                labels,
+                tensor_buf,
+            } => {
+                let (dets, ms) = run_single_inference(
+                    session,
+                    frame.as_raw(),
+                    frame.width(),
+                    frame.height(),
+                    *input_size,
+                    config,
+                    labels,
+                    tensor_buf,
+                );
+                (dets, Some(ms))
+            }
+            InferenceEngine::Async {
+                mailbox,
+                latest,
+                max_detection_age,
+                ..
+            } => {
+                submit_frame_if_idle(mailbox, frame);
+                match latest_detections(latest, *max_detection_age) {
+                    Some(snap) => (snap.detections, Some(snap.inference_ms)),
+                    None => (Vec::new(), None),
+                }
+            }
+        };
 
-        if let Some(snapshot) = self.latest_detections() {
-            self.draw_detections(frame, &snapshot);
+        self.stats
+            .record_frame(ctx, &detections, inference_ms, self.record_per_frame);
+
+        if !detections.is_empty() {
+            self.draw_detections(frame, &detections, inference_ms.unwrap_or(0.0));
         }
 
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        if let InferenceEngine::Async {
+            mailbox, latest, ..
+        } = &self.engine
+        {
+            let (lock, _) = &**mailbox;
+            if let Ok(mut slot) = lock.lock() {
+                *slot = None;
+            }
+            let mut guard = match latest.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = None;
+        }
+        self.stats.clear();
+    }
+
+    fn finish_source(&mut self, source_name: &str, output_dir: Option<&Path>) -> Result<()> {
+        let avg_inference_ms = if self.stats.inference_runs > 0 {
+            self.stats.inference_ms_sum / self.stats.inference_runs as f64
+        } else {
+            0.0
+        };
+
+        let counts_summary = if self.stats.class_counts.is_empty() {
+            "none".to_owned()
+        } else {
+            self.stats
+                .class_counts
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        info!(
+            source = source_name,
+            frames = self.stats.frames_processed,
+            detected_frames = self.stats.frames_with_detections,
+            total_tags = self.stats.total_detections,
+            avg_infer_ms = format_args!("{avg_inference_ms:.1}"),
+            classes = %counts_summary,
+            "Completed object tagging for video"
+        );
+
+        if let Some(dir) = output_dir {
+            let stem = Path::new(source_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(source_name);
+            let json_path = dir.join(format!("{stem}_detections.json"));
+            let report = VideoDetectionReport {
+                source: source_name.to_owned(),
+                frames_processed: self.stats.frames_processed,
+                frames_with_detections: self.stats.frames_with_detections,
+                total_detections: self.stats.total_detections,
+                avg_inference_ms,
+                class_counts: self.stats.class_counts.clone(),
+                frames: std::mem::take(&mut self.stats.records),
+            };
+            let json = serde_json::to_string_pretty(&report)
+                .context("failed to serialize video detection report")?;
+            fs::write(&json_path, json).with_context(|| {
+                format!(
+                    "failed to write detection report '{}'",
+                    json_path.display()
+                )
+            })?;
+            info!(report = %json_path.display(), "Saved per-frame detection JSON");
+        }
+
+        self.reset();
         Ok(())
     }
 }
 
 impl Drop for YoloDetectorProcessor {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        let (_, cvar) = &*self.mailbox;
-        cvar.notify_all();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let InferenceEngine::Async {
+            mailbox,
+            stop_flag,
+            worker,
+            ..
+        } = &mut self.engine
+        {
+            stop_flag.store(true, Ordering::SeqCst);
+            let (_, cvar) = &**mailbox;
+            cvar.notify_all();
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
         }
     }
+}
+
+fn submit_frame_if_idle(
+    mailbox: &Arc<(Mutex<Option<InferenceJob>>, Condvar)>,
+    frame: &RgbaImage,
+) {
+    let (lock, cvar) = &**mailbox;
+    let Ok(mut slot) = lock.try_lock() else {
+        return;
+    };
+    if slot.is_none() {
+        *slot = Some(InferenceJob {
+            rgba: frame.as_raw().clone(),
+            width: frame.width(),
+            height: frame.height(),
+        });
+        cvar.notify_one();
+    }
+}
+
+fn latest_detections(
+    latest: &Arc<RwLock<Option<DetectionSnapshot>>>,
+    max_detection_age: Duration,
+) -> Option<DetectionSnapshot> {
+    let guard = match latest.read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .as_ref()
+        .filter(|snap| snap.updated_at.elapsed() <= max_detection_age)
+        .cloned()
 }
 
 fn build_ort_session(config: &DetectorConfig, video_backend: VideoBackend) -> Result<Session> {
@@ -374,6 +610,66 @@ fn detect_model_input_size(session: &Session, fallback: u32) -> u32 {
     fallback
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_single_inference(
+    session: &mut Session,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    input_size: u32,
+    config: &DetectorConfig,
+    labels: &LabelMap,
+    tensor_buf: &mut [f32],
+) -> (Vec<Detection>, f64) {
+    let t0 = Instant::now();
+    let lb = letterbox_rgba_to_nchw(rgba, width, height, input_size, tensor_buf);
+
+    let tensor = match TensorRef::from_array_view((
+        [1usize, 3, input_size as usize, input_size as usize],
+        &*tensor_buf,
+    )) {
+        Ok(t) => t,
+        Err(err) => {
+            warn!(error = %err, "Failed to wrap YOLO input tensor");
+            return (Vec::new(), t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+    };
+
+    let outputs = match session.run(ort::inputs![tensor]) {
+        Ok(o) => o,
+        Err(err) => {
+            warn!(error = %err, "YOLO ONNX inference failed");
+            return (Vec::new(), t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+    };
+
+    let Some((_, first_output)) = outputs.iter().next() else {
+        return (Vec::new(), t0.elapsed().as_secs_f64() * 1_000.0);
+    };
+
+    let (shape, data) = match first_output.try_extract_tensor::<f32>() {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!(error = %err, "Failed to extract float32 output tensor from YOLO model");
+            return (Vec::new(), t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+    };
+
+    let detections = decode_yolo_output(
+        shape,
+        data,
+        lb,
+        width,
+        height,
+        config.conf_threshold,
+        config.iou_threshold,
+        &config.class_filter,
+        labels,
+    );
+    let inference_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    (detections, inference_ms)
+}
+
 fn run_inference_worker(
     mut session: Session,
     input_size: u32,
@@ -408,52 +704,16 @@ fn run_inference_worker(
             continue;
         };
 
-        let t0 = Instant::now();
-        let lb = letterbox_rgba_to_nchw(&job.rgba, job.width, job.height, input_size, &mut tensor_buf);
-
-        let tensor = match TensorRef::from_array_view((
-            [1usize, 3, input_size as usize, input_size as usize],
-            tensor_buf.as_slice(),
-        )) {
-            Ok(t) => t,
-            Err(err) => {
-                warn!(error = %err, "Failed to wrap YOLO input tensor");
-                continue;
-            }
-        };
-
-        let outputs = match session.run(ort::inputs![tensor]) {
-            Ok(o) => o,
-            Err(err) => {
-                warn!(error = %err, "YOLO ONNX inference failed");
-                continue;
-            }
-        };
-
-        let Some((_, first_output)) = outputs.iter().next() else {
-            continue;
-        };
-
-        let (shape, data) = match first_output.try_extract_tensor::<f32>() {
-            Ok(pair) => pair,
-            Err(err) => {
-                warn!(error = %err, "Failed to extract float32 output tensor from YOLO model");
-                continue;
-            }
-        };
-
-        let detections = decode_yolo_output(
-            shape,
-            data,
-            lb,
+        let (detections, inference_ms) = run_single_inference(
+            &mut session,
+            &job.rgba,
             job.width,
             job.height,
-            config.conf_threshold,
-            config.iou_threshold,
-            &config.class_filter,
+            input_size,
+            &config,
             &labels,
+            &mut tensor_buf,
         );
-        let inference_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
         let mut guard = match latest.write() {
             Ok(g) => g,

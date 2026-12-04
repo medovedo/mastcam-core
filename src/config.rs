@@ -13,6 +13,8 @@ pub const DEFAULT_INPUT_RTSP_URL: &str = "rtsp://mastcam.local:8554/cam-hd";
 pub const DEFAULT_OUTPUT_RTSP_URL: &str = "rtsp://127.0.0.1:8554/cam-hd-processed";
 /// Default UDP bind address for incoming IMU JSON telemetry packets.
 pub const DEFAULT_TELEMETRY_UDP_ADDR: &str = "0.0.0.0:5005";
+/// Default YOLO model path auto-detected in local video file mode.
+pub const DEFAULT_AUTO_YOLO_MODEL_PATH: &str = "./models/yolo11n.onnx";
 
 const DEFAULT_RTSP_LATENCY_MS: u32 = 100;
 const DEFAULT_FRAME_TIMEOUT_MS: u64 = 5_000;
@@ -24,7 +26,7 @@ const DEFAULT_YOLO_CONF_THRESHOLD: f32 = 0.35;
 const DEFAULT_YOLO_IOU_THRESHOLD: f32 = 0.45;
 const DEFAULT_YOLO_INPUT_SIZE: u32 = 640;
 const DEFAULT_YOLO_MAX_AGE_MS: u64 = 750;
-const DEFAULT_YOLO_INTRA_THREADS: usize = 2;
+const DEFAULT_YOLO_INTRA_THREADS: usize = 4;
 const DEFAULT_YOLO_CLASSES: &str = "person,boat";
 
 /// Errors returned while loading or validating runtime configuration.
@@ -32,6 +34,9 @@ const DEFAULT_YOLO_CLASSES: &str = "person,boat";
 pub enum ConfigError {
     #[error("invalid VIDEO_BACKEND value '{0}': expected 'cpu' or 'vaapi'")]
     VideoBackend(String),
+
+    #[error("invalid boolean in {var} ('{value}'): expected true/false or 1/0")]
+    Bool { var: &'static str, value: String },
 
     #[error("invalid socket address in {var} ('{value}'): {source}")]
     SocketAddr {
@@ -99,7 +104,62 @@ impl FromStr for VideoBackend {
     }
 }
 
-/// Optional ONNX object detection settings (enabled when `YOLO_MODEL_PATH` is set).
+/// Input video source: either a live RTSP camera stream or local video file(s).
+#[derive(Debug, Clone)]
+pub enum InputSource {
+    /// Upstream live H.264 RTSP stream.
+    Rtsp(String),
+    /// Local video file or directory of video files (played in sorted order).
+    VideoPath {
+        path: PathBuf,
+        loop_playlist: bool,
+        realtime: bool,
+        limit: Option<usize>,
+    },
+}
+
+impl InputSource {
+    /// Human-readable description for startup logs.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Rtsp(url) => url.clone(),
+            Self::VideoPath {
+                path,
+                loop_playlist,
+                realtime,
+                limit,
+            } => format!(
+                "file:{} (loop={}, realtime={}, limit={:?})",
+                path.display(),
+                loop_playlist,
+                realtime,
+                limit
+            ),
+        }
+    }
+}
+
+/// Output target for processed video frames.
+#[derive(Debug, Clone)]
+pub enum OutputTarget {
+    /// Publish live H.264 stream to local MediaMTX over RTSP.
+    Rtsp(String),
+    /// Write tagged MP4 videos and JSON detection logs to a local directory.
+    VideoDir(PathBuf),
+}
+
+impl OutputTarget {
+    /// Human-readable description for startup logs.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Rtsp(url) => url.clone(),
+            Self::VideoDir(dir) => format!("dir:{}", dir.display()),
+        }
+    }
+}
+
+/// Optional ONNX object detection settings (enabled when `YOLO_MODEL_PATH` is set,
+/// or auto-detected from `./models/yolo11n.onnx` when using `INPUT_VIDEO_PATH`).
 #[derive(Debug, Clone)]
 pub struct DetectorConfig {
     pub model_path: PathBuf,
@@ -109,6 +169,8 @@ pub struct DetectorConfig {
     pub input_size: u32,
     pub max_detection_age: Duration,
     pub intra_threads: usize,
+    /// When `true`, runs inference synchronously on every frame (ideal for offline batch tagging).
+    pub sync_inference: bool,
     /// Allowed class filter (lowercase names or numeric IDs). Empty means allow all classes.
     pub class_filter: Vec<String>,
 }
@@ -116,8 +178,8 @@ pub struct DetectorConfig {
 /// Application-wide configuration loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub input_rtsp_url: String,
-    pub output_rtsp_url: String,
+    pub input: InputSource,
+    pub output: OutputTarget,
     pub video_backend: VideoBackend,
     pub telemetry_udp_addr: SocketAddr,
     pub rtsp_latency_ms: u32,
@@ -127,17 +189,42 @@ pub struct Config {
     pub target_bitrate_kbps: u32,
     pub metrics_log_interval: Duration,
     pub hud_font_path: Option<PathBuf>,
+    pub horizon_overlay: bool,
     pub detector: Option<DetectorConfig>,
 }
 
 impl Config {
     /// Loads configuration from process environment variables, falling back to safe defaults.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let input_rtsp_url = env_or_default("INPUT_RTSP_URL", DEFAULT_INPUT_RTSP_URL);
-        validate_rtsp_url("INPUT_RTSP_URL", &input_rtsp_url)?;
+        let output = match optional_env_path("OUTPUT_VIDEO_DIR") {
+            Some(dir) => OutputTarget::VideoDir(dir),
+            None => {
+                let output_rtsp_url = env_or_default("OUTPUT_RTSP_URL", DEFAULT_OUTPUT_RTSP_URL);
+                validate_rtsp_url("OUTPUT_RTSP_URL", &output_rtsp_url)?;
+                OutputTarget::Rtsp(output_rtsp_url)
+            }
+        };
 
-        let output_rtsp_url = env_or_default("OUTPUT_RTSP_URL", DEFAULT_OUTPUT_RTSP_URL);
-        validate_rtsp_url("OUTPUT_RTSP_URL", &output_rtsp_url)?;
+        let is_file_output = matches!(output, OutputTarget::VideoDir(_));
+
+        let input = match optional_env_path("INPUT_VIDEO_PATH") {
+            Some(path) => {
+                let loop_playlist = parse_env_bool("INPUT_VIDEO_LOOP", !is_file_output)?;
+                let realtime = parse_env_bool("INPUT_VIDEO_REALTIME", !is_file_output)?;
+                let limit = parse_optional_env_usize("INPUT_VIDEO_LIMIT")?;
+                InputSource::VideoPath {
+                    path,
+                    loop_playlist,
+                    realtime,
+                    limit,
+                }
+            }
+            None => {
+                let input_rtsp_url = env_or_default("INPUT_RTSP_URL", DEFAULT_INPUT_RTSP_URL);
+                validate_rtsp_url("INPUT_RTSP_URL", &input_rtsp_url)?;
+                InputSource::Rtsp(input_rtsp_url)
+            }
+        };
 
         let video_backend = match env::var("VIDEO_BACKEND") {
             Ok(val) if !val.trim().is_empty() => VideoBackend::from_str(&val)?,
@@ -167,8 +254,28 @@ impl Config {
         )?;
 
         let hud_font_path = optional_env_path("HUD_FONT_PATH");
+        let horizon_overlay = parse_env_bool("HORIZON_OVERLAY", true)?;
 
-        let detector = match optional_env_path("YOLO_MODEL_PATH") {
+        let explicit_model_raw = env::var("YOLO_MODEL_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
+        let resolved_model_path = match explicit_model_raw.as_deref() {
+            Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("disabled") => None,
+            Some(v) => Some(PathBuf::from(v)),
+            None if matches!(input, InputSource::VideoPath { .. }) => {
+                let candidate = PathBuf::from(DEFAULT_AUTO_YOLO_MODEL_PATH);
+                if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let detector = match resolved_model_path {
             Some(model_path) => {
                 let conf_threshold =
                     parse_env_f32("YOLO_CONF_THRESHOLD", DEFAULT_YOLO_CONF_THRESHOLD)?
@@ -183,6 +290,7 @@ impl Config {
                 let intra_threads =
                     parse_env_u32("YOLO_INTRA_THREADS", DEFAULT_YOLO_INTRA_THREADS as u32)?
                         .clamp(1, 16) as usize;
+                let sync_inference = parse_env_bool("YOLO_SYNC", is_file_output)?;
                 let labels_path = optional_env_path("YOLO_LABELS_PATH");
                 let classes_raw = env_or_default("YOLO_CLASSES", DEFAULT_YOLO_CLASSES);
                 let class_filter = parse_class_filter(&classes_raw);
@@ -195,6 +303,7 @@ impl Config {
                     input_size,
                     max_detection_age: Duration::from_millis(max_age_ms),
                     intra_threads,
+                    sync_inference,
                     class_filter,
                 })
             }
@@ -205,8 +314,8 @@ impl Config {
         let reconnect_max = Duration::from_millis(reconnect_max_ms).max(reconnect_initial);
 
         Ok(Self {
-            input_rtsp_url,
-            output_rtsp_url,
+            input,
+            output,
             video_backend,
             telemetry_udp_addr,
             rtsp_latency_ms,
@@ -216,6 +325,7 @@ impl Config {
             target_bitrate_kbps: target_bitrate_kbps.max(250),
             metrics_log_interval: Duration::from_secs(metrics_log_interval_secs.max(1)),
             hud_font_path,
+            horizon_overlay,
             detector,
         })
     }
@@ -304,6 +414,39 @@ fn parse_env_u64(var: &'static str, default: u64) -> Result<u64, ConfigError> {
     }
 }
 
+fn parse_optional_env_usize(var: &'static str) -> Result<Option<usize>, ConfigError> {
+    match env::var(var) {
+        Ok(val) if !val.trim().is_empty() => val
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|source| ConfigError::Integer {
+                var,
+                value: val,
+                source,
+            }),
+        _ => Ok(None),
+    }
+}
+
+fn parse_env_bool(var: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match env::var(var) {
+        Ok(val) if !val.trim().is_empty() => parse_bool_str(var, &val),
+        _ => Ok(default),
+    }
+}
+
+fn parse_bool_str(var: &'static str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::Bool {
+            var,
+            value: raw.to_owned(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +471,15 @@ mod tests {
         assert!(validate_rtsp_url("INPUT_RTSP_URL", "rtsp://mastcam.local:8554/cam-hd").is_ok());
         assert!(validate_rtsp_url("INPUT_RTSP_URL", "rtsps://mastcam.local:8322/cam-hd").is_ok());
         assert!(validate_rtsp_url("INPUT_RTSP_URL", "http://example.com").is_err());
+    }
+
+    #[test]
+    fn parses_boolean_flags() {
+        assert!(parse_bool_str("TEST", "true").unwrap());
+        assert!(parse_bool_str("TEST", "1").unwrap());
+        assert!(parse_bool_str("TEST", "YES").unwrap());
+        assert!(!parse_bool_str("TEST", "false").unwrap());
+        assert!(!parse_bool_str("TEST", "0").unwrap());
+        assert!(parse_bool_str("TEST", "maybe").is_err());
     }
 }

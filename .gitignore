@@ -3,6 +3,7 @@
 .env
 *.log
 /VIS_Onshore
+/tagged_videos
 .idea/
 /models/*.onnx
 /models/*.pt

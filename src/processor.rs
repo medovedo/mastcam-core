@@ -39,15 +39,15 @@ pub struct PipelineStats {
 
 /// Per-frame metadata provided to `FrameProcessor` implementations.
 #[derive(Debug, Clone, Copy)]
-pub struct FrameContext {
+pub struct FrameContext<'a> {
     pub width: u32,
     pub height: u32,
     /// Presentation timestamp in nanoseconds (for future temporal tracking / sensor fusion).
-    #[allow(dead_code)]
     pub pts_ns: Option<u64>,
-    /// Monotonic frame counter for the current stream session.
-    #[allow(dead_code)]
+    /// Monotonic frame counter for the current stream or video file.
     pub frame_index: u64,
+    /// Optional human-readable source name (e.g. current local video filename).
+    pub source_name: Option<&'a str>,
     pub telemetry: TelemetryState,
     pub stats: PipelineStats,
 }
@@ -62,7 +62,15 @@ pub trait FrameProcessor: Send {
     fn name(&self) -> &'static str;
 
     /// Processes an RGBA video frame in place.
-    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext) -> Result<()>;
+    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) -> Result<()>;
+
+    /// Resets transient per-source state (e.g. cached bounding boxes) before starting a new video.
+    fn reset(&mut self) {}
+
+    /// Called when an input video file finishes; processors may log summaries or write metadata.
+    fn finish_source(&mut self, _source_name: &str, _output_dir: Option<&Path>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Executes an ordered sequence of `FrameProcessor` stages on each incoming frame.
@@ -97,9 +105,22 @@ impl FrameProcessor for ProcessorChain {
         "processor_chain"
     }
 
-    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext) -> Result<()> {
+    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) -> Result<()> {
         for processor in &mut self.processors {
             processor.process(frame, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for processor in &mut self.processors {
+            processor.reset();
+        }
+    }
+
+    fn finish_source(&mut self, source_name: &str, output_dir: Option<&Path>) -> Result<()> {
+        for processor in &mut self.processors {
+            processor.finish_source(source_name, output_dir)?;
         }
         Ok(())
     }
@@ -132,7 +153,7 @@ impl HorizonOverlayProcessor {
         }
     }
 
-    fn draw_artificial_horizon(&self, frame: &mut RgbaImage, ctx: &FrameContext) {
+    fn draw_artificial_horizon(&self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) {
         let w = ctx.width as f32;
         let h = ctx.height as f32;
         let cx = w * 0.5;
@@ -281,7 +302,7 @@ impl HorizonOverlayProcessor {
         draw_filled_circle_small(frame, cx as i32, cy as i32, 2, reticle_color);
     }
 
-    fn draw_hud(&self, frame: &mut RgbaImage, ctx: &FrameContext) {
+    fn draw_hud(&self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) {
         let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f UTC");
         let imu_status = if !ctx.telemetry.has_signal() {
             "NO IMU"
@@ -308,7 +329,10 @@ impl HorizonOverlayProcessor {
             ctx.telemetry.roll_deg, ctx.telemetry.pitch_deg
         );
 
-        let lines = [&line1, &line2, &line3];
+        let mut lines = vec![line1, line2, line3];
+        if let Some(src) = ctx.source_name {
+            lines.push(format!("SRC  {src} | FRAME {}", ctx.frame_index));
+        }
 
         // Scale HUD dimensions cleanly for 720p, 1080p, or smaller test frames.
         let scale_px = (ctx.height as f32 * 0.026).clamp(14.0, 26.0);
@@ -372,7 +396,7 @@ impl FrameProcessor for HorizonOverlayProcessor {
         "horizon_overlay"
     }
 
-    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext) -> Result<()> {
+    fn process(&mut self, frame: &mut RgbaImage, ctx: &FrameContext<'_>) -> Result<()> {
         self.draw_artificial_horizon(frame, ctx);
         self.draw_hud(frame, ctx);
         Ok(())
@@ -563,6 +587,7 @@ mod tests {
             height: 360,
             pts_ns: Some(33_333_333),
             frame_index: 1,
+            source_name: None,
             telemetry: TelemetryState {
                 roll_deg: 12.5,
                 pitch_deg: -4.0,

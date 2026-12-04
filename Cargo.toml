@@ -1,0 +1,42 @@
+[package]
+name = "mastcam-core"
+version = "0.1.0"
+edition = "2024"
+description = "Marine mast-top navigation camera video processing and telemetry overlay service"
+default-run = "mastcam-core"
+
+[[bin]]
+name = "mastcam-core"
+path = "src/main.rs"
+
+[[bin]]
+name = "imu_sim"
+path = "src/bin/imu_sim.rs"
+
+[features]
+default = []
+# Enable Intel OpenVINO execution provider for Intel N150 iGPU acceleration.
+openvino = ["ort/openvino"]
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+image = { version = "0.25", default-features = false }
+imageproc = { version = "0.25", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "tls-native", "copy-dylibs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

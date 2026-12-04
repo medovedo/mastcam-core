@@ -1,0 +1,93 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # 1. Local RTSP -> WebRTC media server for tablets and chartplotters
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: mastcam-mediamtx
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    logging: *default-logging
+
+  # 2. One-shot initializer: exports yolo11n.onnx into ./models/ on first boot if missing
+  model-init:
+    image: ultralytics/ultralytics:latest-cpu
+    container_name: mastcam-model-init
+    restart: "no"
+    volumes:
+      - ./models:/models
+    environment:
+      YOLO_MODEL_NAME: ${YOLO_MODEL_NAME:-yolo11n}
+      YOLO_INPUT_SIZE: ${YOLO_INPUT_SIZE:-640}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        MODEL_FILE="/models/$${YOLO_MODEL_NAME}.onnx"
+        if [ -f "$$MODEL_FILE" ]; then
+          echo "Model $$MODEL_FILE already present; skipping export."
+          exit 0
+        fi
+        echo "Exporting $${YOLO_MODEL_NAME}.pt -> $$MODEL_FILE (imgsz=$${YOLO_INPUT_SIZE})..."
+        cd /tmp
+        yolo export model="$${YOLO_MODEL_NAME}.pt" format=onnx imgsz="$${YOLO_INPUT_SIZE}" simplify=True
+        mv "/tmp/$${YOLO_MODEL_NAME}.onnx" "$$MODEL_FILE"
+        echo "Export complete: $$MODEL_FILE"
+    logging: *default-logging
+
+  # 3. Core video processing, YOLO object detection, and artificial horizon HUD service
+  mastcam-core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mastcam-core:latest
+    container_name: mastcam-core
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      mediamtx:
+        condition: service_started
+      model-init:
+        condition: service_completed_successfully
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ./models:/models:ro
+      - /var/run/avahi-daemon/socket:/var/run/avahi-daemon/socket
+    environment:
+      INPUT_RTSP_URL: ${INPUT_RTSP_URL:-rtsp://mastcam.local:8554/cam-hd}
+      OUTPUT_RTSP_URL: ${OUTPUT_RTSP_URL:-rtsp://127.0.0.1:8554/cam-hd-processed}
+      VIDEO_BACKEND: ${VIDEO_BACKEND:-vaapi}
+      TELEMETRY_UDP_ADDR: ${TELEMETRY_UDP_ADDR:-0.0.0.0:5005}
+      RTSP_LATENCY_MS: ${RTSP_LATENCY_MS:-100}
+      TARGET_BITRATE_KBPS: ${TARGET_BITRATE_KBPS:-4000}
+      YOLO_MODEL_PATH: ${YOLO_MODEL_PATH:-/models/yolo11n.onnx}
+      YOLO_LABELS_PATH: ${YOLO_LABELS_PATH:-}
+      YOLO_CLASSES: ${YOLO_CLASSES:-person,boat}
+      YOLO_CONF_THRESHOLD: ${YOLO_CONF_THRESHOLD:-0.35}
+      YOLO_IOU_THRESHOLD: ${YOLO_IOU_THRESHOLD:-0.45}
+      YOLO_INPUT_SIZE: ${YOLO_INPUT_SIZE:-640}
+      YOLO_INTRA_THREADS: ${YOLO_INTRA_THREADS:-2}
+      LIBVA_DRIVER_NAME: iHD
+      RUST_LOG: ${RUST_LOG:-mastcam_core=info,warn}
+    logging: *default-logging
+
+  # 4. Optional sinusoidal IMU simulator for bench testing (enable with `--profile sim`)
+  imu-sim:
+    image: mastcam-core:latest
+    container_name: mastcam-imu-sim
+    profiles: ["sim"]
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - mastcam-core
+    entrypoint: ["/usr/local/bin/imu_sim"]
+    environment:
+      TELEMETRY_TARGET_ADDR: ${TELEMETRY_TARGET_ADDR:-127.0.0.1:5005}
+      IMU_RATE_HZ: ${IMU_RATE_HZ:-20.0}
+    logging: *default-logging

@@ -1,0 +1,18 @@
+# Minimal MediaMTX configuration for local RTSP ingestion and WebRTC viewing
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+webrtc: yes
+webrtcAddress: :8889
+
+# Disable unused protocols to keep attack surface and CPU usage minimal
+rtmp: no
+hls: no
+srt: no
+
+paths:
+  all_others:
